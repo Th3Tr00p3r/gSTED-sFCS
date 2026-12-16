@@ -23,11 +23,18 @@ Save it, and the next session starts at step 1. If you just want to get going, '
 steps/um' builds a calibration from the scalar in the stage settings plus a guess at the
 swap and the signs - good enough to find a bead, not good enough to trust.
 
-Every move is planned to finish with the same fixed approach vector: the stage is sent
-past the target and then brought back along the approach direction, so backlash enters
-every positioning identically instead of randomly. The stage is still a stepper, though
-- at 2 steps/um one step is 500 nm, so the bead lands within about half a step of where
-you asked. That is fine, because the next scan measures where it actually is.
+Every move - the calibration moves included - is planned to finish with the same fixed
+approach vector: the stage is sent past the target and then brought back along the
+approach direction, so backlash enters every positioning identically instead of randomly.
+A calibration move is made only once the backlash is known to be taken up (the stage is
+where this dialog's last move left it); otherwise the first press takes it up and asks for
+a rescan. The dialog switches the stage on by itself, so the main panel's stage switch need
+not be pressed first.
+
+The stage is still a stepper, though - at 1.6 steps/um one step is about 0.6 um, so the
+bead lands within about half a step of where you asked. That is fine, because the next scan
+measures where it actually is. For the calibration moves, about a third of the scan width
+is a good amount (10 steps for a 20 um scan).
 """
 
 import logging
@@ -73,6 +80,10 @@ class BeadPositioningDialog(QDialog):
         self._pending = None  # (axis, steps) of a move made but not yet recorded
         self._moves = []
         self._calibration = None
+        # where the stage should be after this dialog's last move, which always finishes
+        # along the approach vector; if the stage is anywhere else (moved from the main
+        # panel, or just switched on), the backlash state is unknown again
+        self._expected_pos = None
 
         self.setWindowTitle("Bead Positioning")
         self.setMinimumWidth(540)
@@ -108,7 +119,7 @@ class BeadPositioningDialog(QDialog):
         grid.addWidget(QLabel("Move by (steps)"), 0, 0)
         self._amount_box = QSpinBox()
         self._amount_box.setRange(-2000, 2000)
-        self._amount_box.setValue(200)
+        self._amount_box.setValue(10)
         self._amount_box.setToolTip(
             "Large enough that the bead clearly moves, small enough that it stays in the scan"
         )
@@ -205,19 +216,72 @@ class BeadPositioningDialog(QDialog):
         self._bead_label.setText(f"{self._bead_um[0]:.2f}, {self._bead_um[1]:.2f} um")
         return self._bead_um
 
+    def _approach_steps(self):
+        """The vector every move of this dialog finishes with, in stage steps."""
+
+        sign = self._calibration.approach_sign if self._calibration is not None else (1, 1)
+        backlash = self._backlash_box.value()
+        return (int(sign[0]) * backlash, int(sign[1]) * backlash)
+
+    def _stage_ready(self):
+        """
+        Switch the stage on if needed. Returns whether the backlash is known to be taken
+        up (the stage is where this dialog's last approach left it), or None if the stage
+        cannot be used.
+        """
+
+        switched_on = self._impl.ensure_stage_on()
+        if switched_on is None:
+            self._say("<b>Could not switch the stage on.</b>")
+            return None
+        if switched_on:
+            self._say("Switched the stage on.")
+            return False
+        return (
+            self._expected_pos is not None
+            and self._impl.stage_position_steps() == self._expected_pos
+        )
+
+    def _move_with_approach(self, total_steps):
+        """
+        Move by 'total_steps', finishing along the approach vector: first to the target
+        minus the approach, then the approach itself. Both ends of every move are then
+        reached the same way, so backlash does not enter the displacement.
+        """
+
+        ax, ay = self._approach_steps()
+        start = self._impl.stage_position_steps()
+        moves = [(total_steps[0] - ax, total_steps[1] - ay), (ax, ay)]
+        self._impl.move_stage_steps([m for m in moves if m[0] or m[1]])
+        self._expected_pos = (start[0] + total_steps[0], start[1] + total_steps[1])
+
     def _calibration_move(self, axis: str):
-        if self._read_bead() is None:
-            return
         amount = self._amount_box.value()
         if not amount:
             self._say("Set a non-zero amount first.")
             return
+        ready = self._stage_ready()
+        if ready is None:
+            return
+        if not ready:
+            # take up the backlash first, then the bead has to be found again
+            self._move_with_approach((0, 0))
+            self._pending = None
+            self._say(
+                "Took up the backlash first (back and forth by the backlash amount) - the "
+                "stage was moved from elsewhere, or not by this dialog yet. Rescan, put the "
+                f"crosshair on the bead, then press 'Move {axis.replace('stage_', '').upper()}' "
+                "again."
+            )
+            return
+        if self._read_bead() is None:
+            return
         steps = (amount, 0) if axis == AXIS_NAMES[0] else (0, amount)
         self._pending = (axis, steps, self._bead_um)
-        self._impl.move_stage_steps([steps])
+        self._move_with_approach(steps)
         self._say(
-            f"Moved {axis} by {amount} steps - rescan, put the crosshair on the bead, "
-            f"then press 'Record {axis.replace('stage_', '').upper()}'."
+            f"Moved {axis} by {amount} steps (finishing along the approach) - rescan, put the "
+            f"crosshair on the bead, then press 'Record {axis.replace('stage_', '').upper()}'."
         )
 
     def _record_move(self, axis: str):
@@ -311,7 +375,12 @@ class BeadPositioningDialog(QDialog):
         )
         self._say(text)
         if not dry_run:
+            if self._stage_ready() is None:
+                return
+            start = self._impl.stage_position_steps()
             self._impl.move_stage_steps(plan["moves"])
+            total = plan["total_steps"]
+            self._expected_pos = (start[0] + total[0], start[1] + total[1])
             self._say("Moving - rescan to see where the bead actually landed.")
 
     # ------------------------------------------------------------------ storage

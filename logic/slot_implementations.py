@@ -1424,6 +1424,31 @@ class MainWin:
             raise RuntimeError("'steps per um' is not set in the stage settings")
         return float(steps_per_um)
 
+    def ensure_stage_on(self):
+        """
+        Switch the stage on if it is off, for the bead positioning dialog: pressing a move
+        button there is already the explicit request to move, so the main panel's stage
+        switch need not be pressed first.
+
+        Returns True if the stage was switched on just now, False if it was already on, and
+        None if it could not be switched on. Switching on makes the Arduino's one-step
+        'wake-up' move, which the position counter does not see - so a caller that relies on
+        the backlash having been taken up must take it up again after True.
+        """
+
+        stage = self._app.devices.stage
+        if getattr(stage, "is_on", False):
+            return False
+        if self.device_toggle("stage", leave_on=True) and getattr(stage, "is_on", False):
+            return True
+        return None
+
+    def stage_position_steps(self) -> Tuple[int, int]:
+        """The stage position the program keeps, in steps."""
+
+        pos = self._app.devices.stage.curr_pos
+        return (int(pos.x), int(pos.y))
+
     def move_stage_steps(self, moves) -> None:
         """
         Make a sequence of relative stage moves, in steps, one after the other.
