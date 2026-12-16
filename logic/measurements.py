@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import datetime as dt
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Tuple
 
 import nidaqmx.constants as ni_consts
 import numpy as np
@@ -419,6 +420,37 @@ class MeasurementProcedure:
         else:
             await self.delayer_dvc.toggle(False)
 
+    def _ao_write_data(self) -> Tuple[np.ndarray, str]:
+        """
+        The AO data to write, and which axes it drives.
+
+        An image buffer holds all three axes, in scan-dimension order (for an XY image: X, Y,
+        then the plane axis Z). With a single plane only the two in-plane axes need driving,
+        and the plane axis stays where it is. With several planes the plane axis changes too,
+        so all three axes are written - with the rows put back in X, Y, Z order, which is the
+        order 'start_write_task' assigns them in. (Before, only the two in-plane axes were
+        ever written, so a multi-plane image repeated the same plane n_planes times.)
+        """
+
+        orientation = self.scan_params.get("plane_orientation")
+        dim_order = self.scan_params.get("dim_order")
+        n_planes = self.scan_params.get("n_planes") or 1
+
+        if self.ao_buffer.ndim >= 3:
+            return self.ao_buffer, "XYZ"
+
+        if (
+            self.scan_params.get("pattern") == "image"
+            and n_planes > 1
+            and dim_order is not None
+            and self.ao_buffer.shape[0] == 3
+        ):
+            xyz_ao = np.empty_like(self.ao_buffer)
+            xyz_ao[list(dim_order), :] = self.ao_buffer
+            return xyz_ao, "XYZ"
+
+        return self.ao_buffer, orientation
+
     def init_scan_tasks(self, ao_sample_mode: str) -> None:
         """Doc."""
 
@@ -429,9 +461,10 @@ class MeasurementProcedure:
 
         ao_sample_mode = getattr(ni_consts.AcquisitionType, ao_sample_mode)
 
+        ao_data, ao_type = self._ao_write_data()
         self.scanners_dvc.start_write_task(
-            ao_data=self.ao_buffer,
-            type=self.scan_params["plane_orientation"] if self.ao_buffer.ndim < 3 else "XYZ",
+            ao_data=ao_data,
+            type=ao_type,
             samp_clk_cnfg_xy={
                 "source": self.pxl_clk_dvc.out_term,
                 "sample_mode": ao_sample_mode,
