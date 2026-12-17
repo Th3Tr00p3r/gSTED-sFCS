@@ -199,16 +199,23 @@ class BeamWalkDialog(QDialog):
         check_btn.clicked.connect(self._check_step)
         for btn in (compute_btn, plan_btn, check_btn):
             buttons.addWidget(btn)
-        buttons.addWidget(QLabel("tolerance (px)"))
-        self._tolerance_box = QDoubleSpinBox()
-        self._tolerance_box.setRange(0.1, 1000.0)
-        self._tolerance_box.setDecimals(1)
-        self._tolerance_box.setValue(15.0)
-        self._tolerance_box.setToolTip(
-            "How close to the waypoint counts as done. Raise it above the jitter of the "
-            "fitted centre on that camera; the check also accepts 2% of the planned move."
-        )
-        buttons.addWidget(self._tolerance_box)
+        # one tolerance per camera: their pixels mean very different things (a wide beam
+        # on one, a small focused spot on the other), so one number cannot serve both
+        self._tolerance_boxes = {}
+        for cam_num, default in ((1, 15.0), (2, 3.0)):
+            buttons.addWidget(QLabel(f"tol. cam {cam_num} (px)"))
+            spin = QDoubleSpinBox()
+            spin.setRange(0.1, 1000.0)
+            spin.setDecimals(1)
+            spin.setValue(default)
+            spin.setToolTip(
+                f"How close counts on camera {cam_num}: for the camera being steered, how "
+                "close to the waypoint (2% of the planned move is also accepted); for the "
+                "other camera, how close to where the calibration says it must then be. "
+                "Set it a little above the jitter of the fitted centre on that camera."
+            )
+            self._tolerance_boxes[cam_num] = spin
+            buttons.addWidget(spin)
         layout.addLayout(buttons)
         self._output = QTextEdit()
         self._output.setReadOnly(True)
@@ -405,7 +412,19 @@ class BeamWalkDialog(QDialog):
         self._say("\n".join(lines))
 
     def _check_step(self):
-        """Doc."""
+        """
+        Check step 1: is the steered camera at its waypoint, and is the other camera where
+        the calibration says it must be, given where the steered camera actually is?
+
+        The second part used to compare the other camera with its prediction for the
+        exact waypoint and accept a miss of up to three times the steered camera's own
+        error, in the steered camera's pixels. The two cameras' pixels are not comparable
+        (one sees a wide beam, the other a small focused spot), and a small miss on one
+        can be a large one on the other, so a camera could be far from its prediction and
+        still pass. Now the prediction is moved to account for where the steered camera
+        actually landed (through the measured mirror-1 response of both cameras), and
+        the other camera is held to its own tolerance.
+        """
 
         plan = getattr(self, "_plan", None)
         if plan is None:
@@ -416,32 +435,43 @@ class BeamWalkDialog(QDialog):
             return
 
         steer, other = plan["steer_camera"], plan["other_camera"]
-        reached = current[:2] if steer == 1 else current[2:]
+        rows = {1: [0, 1], 2: [2, 3]}
+        reached = np.asarray(current[rows[steer]], dtype=float)
+        other_now = np.asarray(current[rows[other]], dtype=float)
         waypoint = np.asarray(plan["waypoint"][steer], dtype=float)
-        other_now = np.asarray(current[:2] if other == 1 else current[2:], dtype=float)
-        other_predicted = np.asarray(
+        other_at_waypoint = np.asarray(
             plan["predicted_after_mirror1"]["cam1" if other == 1 else "cam2"], dtype=float
         )
         final_other = np.asarray(
             plan["final_target"]["cam1" if other == 1 else "cam2"], dtype=float
         )
 
-        reached = np.asarray(reached, dtype=float)
-        to_waypoint = float(np.linalg.norm(reached - waypoint))
-        mismatch = float(np.linalg.norm(other_now - other_predicted))
+        # where the other camera must be, given where the steered one actually is: the
+        # remaining miss on the steered camera is undone by mirror 1 alone, through its
+        # measured response on both cameras
+        jacobian = self._calibration.jacobian
+        steer_response = jacobian[np.ix_(rows[steer], [0, 1])]
+        other_response = jacobian[np.ix_(rows[other], [0, 1])]
+        miss = reached - waypoint
+        mirror1_extra, *_ = np.linalg.lstsq(steer_response, miss, rcond=None)
+        other_expected = other_at_waypoint + other_response @ mirror1_extra
+
+        to_waypoint = float(np.linalg.norm(miss))
+        mismatch = float(np.linalg.norm(other_now - other_expected))
         start = np.asarray(plan["start"][steer], dtype=float)
         step_length = float(np.linalg.norm(waypoint - start))
-        # done means: inside the tolerance the user set, or within 2% of the move asked for
-        tolerance = max(self._tolerance_box.value(), 0.02 * step_length)
+        steer_tolerance = max(self._tolerance_boxes[steer].value(), 0.02 * step_length)
+        other_tolerance = self._tolerance_boxes[other].value()
         done_fraction = 100 * (1 - to_waypoint / step_length) if step_length > 0 else 100.0
 
         lines = [
-            f"Camera {steer}: {to_waypoint:.1f} px from the waypoint "
-            f"({done_fraction:.0f}% of a {step_length:.0f} px move done, "
-            f"tolerance {tolerance:.1f} px).",
-            f"Camera {other}: {mismatch:.1f} px from the step-1 prediction "
-            f"(predicted ({other_predicted[0]:.1f}, {other_predicted[1]:.1f}), "
-            f"actual ({other_now[0]:.1f}, {other_now[1]:.1f})).",
+            f"Camera {steer}: ({reached[0]:.1f}, {reached[1]:.1f}), {to_waypoint:.1f} px from "
+            f"the waypoint ({waypoint[0]:.1f}, {waypoint[1]:.1f}) - {done_fraction:.0f}% of a "
+            f"{step_length:.0f} px move done, tolerance {steer_tolerance:.1f} px.",
+            f"Camera {other}: ({other_now[0]:.1f}, {other_now[1]:.1f}); the calibration says "
+            f"({other_expected[0]:.1f}, {other_expected[1]:.1f}) for where camera {steer} is "
+            f"now (({other_at_waypoint[0]:.1f}, {other_at_waypoint[1]:.1f}) at the exact "
+            f"waypoint) - {mismatch:.1f} px off, tolerance {other_tolerance:.1f} px.",
         ]
 
         previous = getattr(self, "_last_check_reading", None)
@@ -449,7 +479,7 @@ class BeamWalkDialog(QDialog):
         # pressing the button twice
         if (
             previous is not None
-            and to_waypoint > max(self._tolerance_box.value(), 0.02 * step_length)
+            and to_waypoint > steer_tolerance
             and np.allclose(previous, reached, atol=1e-6)
         ):
             lines.append(
@@ -466,18 +496,21 @@ class BeamWalkDialog(QDialog):
             f"Camera {steer} should hold still."
         )
 
-        if to_waypoint > tolerance:
+        if to_waypoint > steer_tolerance:
             lines.append(
-                "Not there yet. Keep steering mirror 1, or raise the tolerance above the "
-                "jitter of the fitted centre on that camera - the step is only meant to "
-                "get you close, and what remains is absorbed by the next 'Plan two moves'."
+                "Not there yet. Keep steering mirror 1, or raise camera "
+                f"{steer}'s tolerance above the jitter of its fitted centre - the step is "
+                "only meant to get you close, and what remains is absorbed by the next "
+                "'Plan two moves'."
             )
             lines.append(f"When you are satisfied: {step_2}")
-        elif mismatch > max(3 * to_waypoint, tolerance):
+        elif mismatch > other_tolerance:
             lines.append(
-                "Step 1 reached, but camera "
-                f"{other} is further from its prediction than step 1's own error, so the "
-                "calibration no longer describes the mirrors: re-record the moves."
+                f"Step 1 reached, but camera {other} is {mismatch:.1f} px from where the "
+                "calibration puts it, so the calibration no longer describes the mirrors "
+                "(or the fit on that camera is off - check its crosshair sits on the spot). "
+                "Re-record the moves. If its fitted centre jitters by more than "
+                f"{other_tolerance:.1f} px, raise that camera's tolerance instead."
             )
         else:
             lines.append(f"Step 1 done. {step_2}")
