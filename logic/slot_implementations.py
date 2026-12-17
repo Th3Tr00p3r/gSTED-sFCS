@@ -1431,9 +1431,8 @@ class MainWin:
         switch need not be pressed first.
 
         Returns True if the stage was switched on just now, False if it was already on, and
-        None if it could not be switched on. Switching on makes the Arduino's one-step
-        'wake-up' move, which the position counter does not see - so a caller that relies on
-        the backlash having been taken up must take it up again after True.
+        None if it could not be switched on. (Switching on makes the Arduino's one-step
+        'wake-up' move in +y; the stage records it for its backlash bookkeeping.)
         """
 
         stage = self._app.devices.stage
@@ -1448,6 +1447,16 @@ class MainWin:
 
         pos = self._app.devices.stage.curr_pos
         return (int(pos.x), int(pos.y))
+
+    def stage_backlash_state(self, approach_sign, backlash_steps: int):
+        """
+        Per axis (x, y): (is the backlash taken up in the approach direction, the direction
+        of the last motion (+1/-1, or None if unknown), steps run in it since reversing).
+        """
+
+        stage = self._app.devices.stage
+        ready = stage.backlash_taken_up(approach_sign, backlash_steps)
+        return [(ready[i], stage.run_direction[i], stage.run_length[i]) for i in (0, 1)]
 
     def move_stage_steps(self, moves) -> None:
         """

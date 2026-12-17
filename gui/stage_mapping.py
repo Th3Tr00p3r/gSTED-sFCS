@@ -26,9 +26,10 @@ swap and the signs - good enough to find a bead, not good enough to trust.
 Every move - the calibration moves included - is planned to finish with the same fixed
 approach vector: the stage is sent past the target and then brought back along the
 approach direction, so backlash enters every positioning identically instead of randomly.
-A calibration move is made only once the backlash is known to be taken up (the stage is
-where this dialog's last move left it); otherwise the first press takes it up and asks for
-a rescan. The dialog switches the stage on by itself, so the main panel's stage switch need
+A calibration move is made only once the backlash is known to be taken up: the stage
+keeps track of the direction of its last motion on each axis, whoever made it, and the
+last motion must have gone the approach way by at least the backlash. Otherwise the first
+press takes it up and asks for a rescan. The dialog switches the stage on by itself, so the main panel's stage switch need
 not be pressed first.
 
 The stage is still a stepper, though - at 1.6 steps/um one step is about 0.6 um, so the
@@ -80,10 +81,6 @@ class BeadPositioningDialog(QDialog):
         self._pending = None  # (axis, steps) of a move made but not yet recorded
         self._moves = []
         self._calibration = None
-        # where the stage should be after this dialog's last move, which always finishes
-        # along the approach vector; if the stage is anywhere else (moved from the main
-        # panel, or just switched on), the backlash state is unknown again
-        self._expected_pos = None
 
         self.setWindowTitle("Bead Positioning")
         self.setMinimumWidth(540)
@@ -225,22 +222,33 @@ class BeadPositioningDialog(QDialog):
 
     def _stage_ready(self):
         """
-        Switch the stage on if needed. Returns whether the backlash is known to be taken
-        up (the stage is where this dialog's last approach left it), or None if the stage
-        cannot be used.
+        Switch the stage on if needed. Returns whether the backlash is taken up in the
+        approach direction on both axes, or None if the stage cannot be used.
+
+        The stage itself keeps track of the direction of its last motion on each axis
+        (whoever made it - this dialog, the main panel or a measurement), so any move
+        that ended going the approach way by at least the backlash counts.
         """
 
-        switched_on = self._impl.ensure_stage_on()
-        if switched_on is None:
+        if self._impl.ensure_stage_on() is None:
             self._say("<b>Could not switch the stage on.</b>")
             return None
-        if switched_on:
-            self._say("Switched the stage on.")
-            return False
-        return (
-            self._expected_pos is not None
-            and self._impl.stage_position_steps() == self._expected_pos
-        )
+        approach = self._approach_steps()
+        sign = (int(np.sign(approach[0]) or 1), int(np.sign(approach[1]) or 1))
+        state = self._impl.stage_backlash_state(sign, self._backlash_box.value())
+        not_ready = []
+        for axis_name, (ready, direction, run) in zip("xy", state):
+            if not ready:
+                if direction is None:
+                    why = "not moved since the program started"
+                elif direction != sign["xy".index(axis_name)]:
+                    why = f"last moved {'+' if direction > 0 else '-'}{axis_name}, against the approach"
+                else:
+                    why = f"only {run} steps the approach way, less than the backlash"
+                not_ready.append(f"{axis_name}: {why}")
+        if not_ready:
+            self._say("Backlash not taken up (" + "; ".join(not_ready) + ").")
+        return not not_ready
 
     def _move_with_approach(self, total_steps):
         """
@@ -250,10 +258,8 @@ class BeadPositioningDialog(QDialog):
         """
 
         ax, ay = self._approach_steps()
-        start = self._impl.stage_position_steps()
         moves = [(total_steps[0] - ax, total_steps[1] - ay), (ax, ay)]
         self._impl.move_stage_steps([m for m in moves if m[0] or m[1]])
-        self._expected_pos = (start[0] + total_steps[0], start[1] + total_steps[1])
 
     def _calibration_move(self, axis: str):
         amount = self._amount_box.value()
@@ -268,10 +274,9 @@ class BeadPositioningDialog(QDialog):
             self._move_with_approach((0, 0))
             self._pending = None
             self._say(
-                "Took up the backlash first (back and forth by the backlash amount) - the "
-                "stage was moved from elsewhere, or not by this dialog yet. Rescan, put the "
-                f"crosshair on the bead, then press 'Move {axis.replace('stage_', '').upper()}' "
-                "again."
+                "So I took it up first (back and forth by the backlash amount). Rescan, put "
+                "the crosshair on the bead, then press "
+                f"'Move {axis.replace('stage_', '').upper()}' again."
             )
             return
         if self._read_bead() is None:
@@ -375,12 +380,12 @@ class BeadPositioningDialog(QDialog):
         )
         self._say(text)
         if not dry_run:
-            if self._stage_ready() is None:
+            if self._impl.ensure_stage_on() is None:
+                self._say("<b>Could not switch the stage on.</b>")
                 return
-            start = self._impl.stage_position_steps()
+            # no backlash check needed: the plan overshoots and comes back along the
+            # approach, which takes the backlash up whatever state it was in
             self._impl.move_stage_steps(plan["moves"])
-            total = plan["total_steps"]
-            self._expected_pos = (start[0] + total[0], start[1] + total[1])
             self._say("Moving - rescan to see where the bead actually landed.")
 
     # ------------------------------------------------------------------ storage

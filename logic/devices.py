@@ -1417,6 +1417,12 @@ class StepperStage(BaseDevice, PyVISA, metaclass=DeviceCheckerMetaClass):
             self.toggle(False)
 
         self.is_moving = False
+        # backlash bookkeeping, per axis (x, y): the direction of the last motion and how
+        # many steps the stage has gone in that direction since it last reversed. This is
+        # mechanical state, so it survives switching the stage off and on; it is unknown
+        # (None) only until the first move after the program starts.
+        self.run_direction = [None, None]
+        self.run_length = [0, 0]
         try:
             self.curr_pos = Vector(*load_object(self.LAST_POS_FILEPATH), "steps")
         except FileNotFoundError:
@@ -1458,6 +1464,33 @@ class StepperStage(BaseDevice, PyVISA, metaclass=DeviceCheckerMetaClass):
                 self.write("my 1")  # fake move
                 time.sleep(0.1)  # needed for command to digest correctly
                 self.write("ryx ")  # release
+                # the 'fake' move is one real step in +y as far as backlash is concerned
+                with suppress(AttributeError):  # not yet set during __init__
+                    self._record_run(1, 1)
+
+    def _record_run(self, axis: int, steps: int) -> None:
+        """Keep track of the direction of motion along one axis, for backlash."""
+
+        if not steps:
+            return
+        direction = 1 if steps > 0 else -1
+        if self.run_direction[axis] == direction:
+            self.run_length[axis] += abs(steps)
+        else:
+            self.run_direction[axis] = direction
+            self.run_length[axis] = abs(steps)
+
+    def backlash_taken_up(self, approach_sign, backlash_steps: int) -> List[bool]:
+        """
+        Per axis: is the backlash taken up in the approach direction, i.e. did the stage
+        last move that way, by at least the backlash, since it last reversed?
+        """
+
+        return [
+            self.run_direction[axis] == int(np.sign(approach_sign[axis]))
+            and self.run_length[axis] >= backlash_steps
+            for axis in (0, 1)
+        ]
 
     async def move(self, vec: Vector, relative=True) -> None:
         """
@@ -1506,6 +1539,8 @@ class StepperStage(BaseDevice, PyVISA, metaclass=DeviceCheckerMetaClass):
                     self.write("ryx ")  # release
                     self.last_pos = self.curr_pos  # keep last position
                     self.curr_pos += vec  # keep current position
+                    self._record_run(0, int(vec.x))
+                    self._record_run(1, int(vec.y))
 
                     # keep last position in file
                     save_object(self.curr_pos, self.LAST_POS_FILEPATH)
